@@ -1,0 +1,245 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOrgMember(orgId) {
+      return isSignedIn() &&
+        exists(/databases/$(database)/documents/organizations/$(orgId)/memberships/$(request.auth.uid)) &&
+        get(/databases/$(database)/documents/organizations/$(orgId)/memberships/$(request.auth.uid)).data.status == 'active';
+    }
+
+    function isOrgAdmin(orgId) {
+      return isOrgMember(orgId) &&
+        get(/databases/$(database)/documents/organizations/$(orgId)/memberships/$(request.auth.uid)).data.role == 'admin';
+    }
+
+    function isValidOrganization(data, orgId) {
+      return data.keys().hasAll(['id', 'name', 'slug', 'ownerId', 'plan', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['id', 'name', 'slug', 'ownerId', 'plan', 'createdAt', 'updatedAt']) &&
+        isValidId(data.id) &&
+        data.id == orgId &&
+        data.name is string && data.name.size() >= 1 && data.name.size() <= 120 &&
+        data.slug is string && data.slug.size() >= 2 && data.slug.size() <= 64 && data.slug.matches('^[a-z0-9\\-]+$') &&
+        isValidId(data.ownerId) &&
+        data.plan in ['starter', 'business', 'enterprise'] &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidUserProfile(data, userId) {
+      return data.keys().hasAll(['uid', 'email', 'displayName', 'emailVerified', 'authProvider', 'lastLoginAt', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['uid', 'email', 'displayName', 'emailVerified', 'authProvider', 'defaultOrganizationId', 'lastLoginAt', 'createdAt', 'updatedAt']) &&
+        isValidId(data.uid) &&
+        data.uid == userId &&
+        data.email is string && data.email.size() >= 3 && data.email.size() <= 254 &&
+        data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 120 &&
+        data.emailVerified is bool &&
+        data.authProvider in ['password', 'google.com'] &&
+        (!('defaultOrganizationId' in data) || isValidId(data.defaultOrganizationId)) &&
+        data.lastLoginAt is timestamp &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidUserSession(data, userId, sessionId) {
+      return data.keys().hasAll(['id', 'userId', 'deviceLabel', 'status', 'expiresAt', 'lastActiveAt', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['id', 'userId', 'deviceLabel', 'status', 'expiresAt', 'lastActiveAt', 'createdAt', 'updatedAt']) &&
+        isValidId(data.id) &&
+        data.id == sessionId &&
+        isValidId(data.userId) &&
+        data.userId == userId &&
+        data.deviceLabel is string && data.deviceLabel.size() >= 1 && data.deviceLabel.size() <= 120 &&
+        data.status in ['active', 'revoked', 'expired'] &&
+        data.expiresAt is timestamp &&
+        data.lastActiveAt is timestamp &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidMembership(data, orgId, membershipId) {
+      return data.keys().hasAll(['id', 'organizationId', 'userId', 'role', 'status', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['id', 'organizationId', 'userId', 'role', 'status', 'createdAt', 'updatedAt']) &&
+        isValidId(data.id) &&
+        data.id == membershipId &&
+        isValidId(data.organizationId) &&
+        data.organizationId == orgId &&
+        isValidId(data.userId) &&
+        data.userId == membershipId &&
+        data.role in ['admin', 'specialist', 'member'] &&
+        data.status in ['active', 'invited', 'suspended'] &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    match /organizations/{organizationId} {
+      allow get: if isValidId(organizationId) &&
+        (isOrgMember(organizationId) || (isSignedIn() && existing().ownerId == request.auth.uid));
+
+      allow list: if isSignedIn() && existing().ownerId == request.auth.uid;
+
+      allow create: if isVerifiedUser() &&
+        isValidId(organizationId) &&
+        isValidOrganization(incoming(), organizationId) &&
+        incoming().ownerId == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        existsAfter(/databases/$(database)/documents/organizations/$(organizationId)/memberships/$(request.auth.uid));
+
+      allow update: if isVerifiedUser() &&
+        isValidId(organizationId) &&
+        isValidOrganization(incoming(), organizationId) &&
+        (isOrgAdmin(organizationId) || existing().ownerId == request.auth.uid) &&
+        incoming().id == existing().id &&
+        incoming().ownerId == existing().ownerId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['name', 'slug', 'plan', 'updatedAt']);
+
+      allow delete: if isVerifiedUser() &&
+        isValidId(organizationId) &&
+        existing().ownerId == request.auth.uid;
+
+      match /memberships/{membershipId} {
+        allow get: if isValidId(organizationId) &&
+          isValidId(membershipId) &&
+          (isOrgMember(organizationId) || (isSignedIn() && membershipId == request.auth.uid));
+
+        allow list: if isSignedIn() && existing().userId == request.auth.uid;
+
+        allow create: if isVerifiedUser() &&
+          isValidId(organizationId) &&
+          isValidId(membershipId) &&
+          isValidMembership(incoming(), organizationId, membershipId) &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time &&
+          (
+            (
+              membershipId == request.auth.uid &&
+              incoming().role == 'admin' &&
+              incoming().status == 'active' &&
+              getAfter(/databases/$(database)/documents/organizations/$(organizationId)).data.ownerId == request.auth.uid
+            ) ||
+            (
+              exists(/databases/$(database)/documents/organizations/$(organizationId)) &&
+              isOrgAdmin(organizationId)
+            )
+          );
+
+        allow update: if isVerifiedUser() &&
+          isValidId(organizationId) &&
+          isValidId(membershipId) &&
+          isValidMembership(incoming(), organizationId, membershipId) &&
+          isOrgAdmin(organizationId) &&
+          incoming().id == existing().id &&
+          incoming().organizationId == existing().organizationId &&
+          incoming().userId == existing().userId &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['role', 'status', 'updatedAt']);
+
+        allow delete: if isVerifiedUser() &&
+          isValidId(organizationId) &&
+          isValidId(membershipId) &&
+          isOrgAdmin(organizationId) &&
+          membershipId != get(/databases/$(database)/documents/organizations/$(organizationId)).data.ownerId;
+      }
+    }
+
+    match /users/{userId} {
+      allow get: if isValidId(userId) && isSignedIn() && request.auth.uid == userId;
+      allow list: if false;
+
+      allow create: if isSignedIn() &&
+        isValidId(userId) &&
+        request.auth.uid == userId &&
+        isValidUserProfile(incoming(), userId) &&
+        incoming().emailVerified == request.auth.token.email_verified &&
+        incoming().lastLoginAt == request.time &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+
+      allow update: if isSignedIn() &&
+        isValidId(userId) &&
+        request.auth.uid == userId &&
+        isValidUserProfile(incoming(), userId) &&
+        incoming().uid == existing().uid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().emailVerified == request.auth.token.email_verified &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'email',
+          'displayName',
+          'emailVerified',
+          'authProvider',
+          'defaultOrganizationId',
+          'lastLoginAt',
+          'updatedAt'
+        ]);
+
+      allow delete: if false;
+
+      match /sessions/{sessionId} {
+        allow get: if isValidId(userId) &&
+          isValidId(sessionId) &&
+          isSignedIn() &&
+          request.auth.uid == userId;
+
+        allow list: if isSignedIn() && existing().userId == request.auth.uid;
+
+        allow create: if isSignedIn() &&
+          isValidId(userId) &&
+          isValidId(sessionId) &&
+          request.auth.uid == userId &&
+          isValidUserSession(incoming(), userId, sessionId) &&
+          incoming().status == 'active' &&
+          incoming().lastActiveAt == request.time &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time;
+
+        allow update: if isSignedIn() &&
+          isValidId(userId) &&
+          isValidId(sessionId) &&
+          request.auth.uid == userId &&
+          isValidUserSession(incoming(), userId, sessionId) &&
+          incoming().id == existing().id &&
+          incoming().userId == existing().userId &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['status', 'lastActiveAt', 'updatedAt']);
+
+        allow delete: if isSignedIn() &&
+          isValidId(userId) &&
+          isValidId(sessionId) &&
+          request.auth.uid == userId;
+      }
+    }
+
+    match /_meta/{migrationId} {
+      allow read, write: if false;
+    }
+  }
+}
